@@ -19,9 +19,18 @@ pub struct GrpcBlobStore<T> {
     /// The internal reference to a gRPC client.
     /// Cloning it is cheap, and it internally handles concurrent requests.
     client: proto::blob_store_service_client::BlobStoreServiceClient<T>,
+    /// See [BlobStore::single_chunk_blobs_implicit].
+    single_chunk_blobs_implicit: bool,
 }
 
 impl<T> GrpcBlobStore<T> {
+    /// Declare that the remote resolves single-chunk blobs implicitly
+    /// (see [BlobStore::single_chunk_blobs_implicit]).
+    pub fn with_single_chunk_blobs_implicit(mut self, implicit: bool) -> Self {
+        self.single_chunk_blobs_implicit = implicit;
+        self
+    }
+
     /// construct a [GrpcBlobStore] from a [proto::blob_store_service_client::BlobStoreServiceClient].
     pub fn from_client(
         instance_name: String,
@@ -30,6 +39,7 @@ impl<T> GrpcBlobStore<T> {
         Self {
             instance_name,
             client,
+            single_chunk_blobs_implicit: false,
         }
     }
 }
@@ -101,6 +111,10 @@ where
             Err(err) => Err(Error::Tonic(err))?,
         }
     }
+
+    fn single_chunk_blobs_implicit(&self) -> bool {
+        self.single_chunk_blobs_implicit
+    }
 }
 
 /// Configuration for a [GrpcBlobStore].
@@ -108,12 +122,35 @@ where
 #[serde(deny_unknown_fields)]
 pub struct GRPCBlobStoreConfig {
     url: url::Url,
+    /// The remote resolves single-chunk blobs implicitly
+    /// (see [BlobStore::single_chunk_blobs_implicit]). In URL form, this is the
+    /// `implicit-single-chunk-blobs=1` query parameter.
+    #[serde(default)]
+    implicit_single_chunk_blobs: bool,
 }
+
+/// URL query parameter enabling [GRPCBlobStoreConfig::implicit_single_chunk_blobs].
+const IMPLICIT_SINGLE_CHUNK_BLOBS_PARAM: &str = "implicit-single-chunk-blobs";
 
 impl TryFrom<url::Url> for GRPCBlobStoreConfig {
     type Error = Box<dyn std::error::Error + Send + Sync>;
     fn try_from(url: url::Url) -> Result<Self, Self::Error> {
-        Ok(GRPCBlobStoreConfig { url })
+        let mut implicit_single_chunk_blobs = false;
+        for (k, v) in url.query_pairs() {
+            if k == IMPLICIT_SINGLE_CHUNK_BLOBS_PARAM {
+                implicit_single_chunk_blobs = match v.as_ref() {
+                    "1" => true,
+                    "0" => false,
+                    _ => Err(format!(
+                        "{IMPLICIT_SINGLE_CHUNK_BLOBS_PARAM} must be 0 or 1"
+                    ))?,
+                };
+            }
+        }
+        Ok(GRPCBlobStoreConfig {
+            url,
+            implicit_single_chunk_blobs,
+        })
     }
 }
 
@@ -129,10 +166,10 @@ impl ServiceBuilder for GRPCBlobStoreConfig {
             crate::tonic::channel_from_url(&self.url).await?,
             snix_tracing::propagate::tonic::send_trace,
         );
-        Ok(Arc::new(GrpcBlobStore::from_client(
-            instance_name.to_string(),
-            client,
-        )))
+        Ok(Arc::new(
+            GrpcBlobStore::from_client(instance_name.to_string(), client)
+                .with_single_chunk_blobs_implicit(self.implicit_single_chunk_blobs),
+        ))
     }
 }
 
@@ -149,5 +186,32 @@ enum Error {
 impl From<Error> for super::Error {
     fn from(value: Error) -> Self {
         super::Error(Box::new(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GRPCBlobStoreConfig;
+
+    #[test]
+    fn implicit_single_chunk_blobs_url_param() {
+        let parse = |s: &str| GRPCBlobStoreConfig::try_from(url::Url::parse(s).unwrap());
+
+        assert!(
+            !parse("grpc+http://[::1]:8000")
+                .unwrap()
+                .implicit_single_chunk_blobs
+        );
+        assert!(
+            parse("grpc+http://[::1]:8000?implicit-single-chunk-blobs=1")
+                .unwrap()
+                .implicit_single_chunk_blobs
+        );
+        assert!(
+            !parse("grpc+http://[::1]:8000?wait-connect=0&implicit-single-chunk-blobs=0")
+                .unwrap()
+                .implicit_single_chunk_blobs
+        );
+        assert!(parse("grpc+http://[::1]:8000?implicit-single-chunk-blobs=yes").is_err());
     }
 }

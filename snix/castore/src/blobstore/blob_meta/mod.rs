@@ -21,6 +21,17 @@ impl BlobMeta {
         self.chunk_metas.last().map(|cm| cm.end).unwrap_or_default()
     }
 
+    /// Whether this describes the blob with `blob_digest` as (at most) one chunk, which then
+    /// necessarily is the whole blob and shares its digest. True for the empty blob too, which
+    /// has no chunks at all.
+    pub fn is_single_chunk(&self, blob_digest: &B3Digest) -> bool {
+        match &*self.chunk_metas {
+            [] => blob_digest == &B3Digest::EMPTY,
+            [chunk] => &chunk.digest == blob_digest,
+            _ => false,
+        }
+    }
+
     /// Constructs from an iterator of digests and chunk sizes.
     ///
     /// NOTE: The empty chunk is skipped silently, as there's no point fetching it.

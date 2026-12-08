@@ -375,7 +375,7 @@ mod tests {
 
         assert!(
             blob_engine
-                .has(&HELLOWORLD_BLOB_DIGEST)
+                .has(&HELLOWORLD_BLOB_DIGEST, None)
                 .await
                 .expect("blobengine to have blob")
         )

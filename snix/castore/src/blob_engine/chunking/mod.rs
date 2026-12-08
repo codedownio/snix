@@ -42,8 +42,20 @@ where
     BS: BlobStore,
     CS: ChunkStore + Clone + 'static,
 {
-    #[tracing::instrument(skip_all, fields(blob_digest=%digest))]
-    async fn has(&self, digest: &B3Digest) -> Result<bool, super::Error> {
+    #[tracing::instrument(skip_all, fields(blob_digest=%digest, blob.size_hint=size_hint))]
+    async fn has(&self, digest: &B3Digest, size_hint: Option<u64>) -> Result<bool, super::Error> {
+        // With implicit single-chunk blobs, a blob too small to have been chunked exists
+        // exactly if its chunk does, so the chunk store alone can answer.
+        if self.blob_store.single_chunk_blobs_implicit()
+            && let Some(size_hint) = size_hint
+            && size_hint < (self.avg_chunk_size as u64) / 2
+        {
+            return Ok(self
+                .chunk_store
+                .has(digest)
+                .await
+                .map_err(Error::Chunkstore)?);
+        }
         Ok(self
             .blob_store
             .has(digest)
@@ -108,5 +120,125 @@ enum Error {
 impl From<Error> for super::Error {
     fn from(value: Error) -> Self {
         Self(value.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use tokio::io::AsyncWriteExt;
+    use tonic::async_trait;
+
+    use super::ChunkingBlobEngine;
+    use crate::{
+        B3Digest,
+        blob_engine::BlobEngine,
+        blobstore::{self, BlobMeta, BlobStore, memory::MemoryBlobStore},
+        chunkstore::memory::MemoryChunkStore,
+        fixtures::{HELLOWORLD_BLOB_CONTENTS, HELLOWORLD_BLOB_DIGEST},
+    };
+
+    /// A [MemoryBlobStore] that counts the requests it gets, and can claim to resolve
+    /// single-chunk blobs implicitly.
+    #[derive(Clone, Default)]
+    struct CountingBlobStore {
+        inner: MemoryBlobStore,
+        implicit: bool,
+        has_calls: Arc<AtomicUsize>,
+        put_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BlobStore for CountingBlobStore {
+        async fn get(&self, digest: &B3Digest) -> Result<Option<BlobMeta>, blobstore::Error> {
+            self.inner.get(digest).await
+        }
+        async fn has(&self, digest: &B3Digest) -> Result<bool, blobstore::Error> {
+            self.has_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.has(digest).await
+        }
+        async fn put(
+            &self,
+            digest: &B3Digest,
+            blob_meta: BlobMeta,
+        ) -> Result<(), blobstore::Error> {
+            self.put_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.put(digest, blob_meta).await
+        }
+        fn single_chunk_blobs_implicit(&self) -> bool {
+            self.implicit
+        }
+    }
+
+    fn engine(
+        implicit: bool,
+        avg_chunk_size: u32,
+    ) -> (
+        ChunkingBlobEngine<CountingBlobStore, MemoryChunkStore>,
+        CountingBlobStore,
+    ) {
+        let blob_store = CountingBlobStore {
+            implicit,
+            ..Default::default()
+        };
+        let engine = ChunkingBlobEngine::builder()
+            .blob_store(blob_store.clone())
+            .chunk_store(MemoryChunkStore::default())
+            .avg_chunk_size(avg_chunk_size)
+            .build();
+        (engine, blob_store)
+    }
+
+    async fn write(engine: &impl BlobEngine, data: &[u8]) -> B3Digest {
+        let mut w = engine.open_write().await;
+        w.write_all(data).await.unwrap();
+        w.close().await.unwrap()
+    }
+
+    /// Closing a writer persists the [BlobMeta] with one put, and no existence check before it.
+    #[tokio::test]
+    async fn close_puts_without_checking_first() {
+        let (engine, blob_store) = engine(false, 256 * 1024);
+        let digest = write(&engine, HELLOWORLD_BLOB_CONTENTS).await;
+
+        assert_eq!(digest, *HELLOWORLD_BLOB_DIGEST);
+        assert_eq!(blob_store.has_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(blob_store.put_calls.load(Ordering::SeqCst), 1);
+        assert!(engine.has(&digest, None).await.unwrap());
+    }
+
+    /// With implicit single-chunk blobs, a small blob never touches the blob store: not when
+    /// written, and not when checked for with a size hint.
+    #[tokio::test]
+    async fn implicit_single_chunk_blob_skips_the_blob_store() {
+        let (engine, blob_store) = engine(true, 256 * 1024);
+        let size = Some(HELLOWORLD_BLOB_CONTENTS.len() as u64);
+
+        assert!(!engine.has(&HELLOWORLD_BLOB_DIGEST, size).await.unwrap());
+        let digest = write(&engine, HELLOWORLD_BLOB_CONTENTS).await;
+        assert!(engine.has(&digest, size).await.unwrap());
+
+        assert_eq!(digest, *HELLOWORLD_BLOB_DIGEST);
+        assert_eq!(blob_store.has_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(blob_store.put_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A blob that ends up as several chunks is still registered in an implicit store, and a
+    /// size hint too large to rule chunking out is still answered by the blob store.
+    #[tokio::test]
+    async fn implicit_store_still_gets_multi_chunk_blobs() {
+        let (engine, blob_store) = engine(true, 512);
+        let data: Vec<u8> = (0..64 * 1024u32).flat_map(|i| i.to_le_bytes()).collect();
+        let size = Some(data.len() as u64);
+
+        let digest = write(&engine, &data).await;
+
+        assert_eq!(blob_store.put_calls.load(Ordering::SeqCst), 1);
+        assert!(engine.has(&digest, size).await.unwrap());
+        assert_eq!(blob_store.has_calls.load(Ordering::SeqCst), 1);
     }
 }

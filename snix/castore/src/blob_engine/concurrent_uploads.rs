@@ -130,7 +130,7 @@ where
                 async move {
                     // We know the blob digest already, check it exists before sending it.
                     if blob_engine
-                        .has(&digest)
+                        .has(&digest, Some(expected_size))
                         .await
                         .map_err(|e| Error::BlobCheck(path.clone(), e))?
                     {

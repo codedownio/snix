@@ -66,7 +66,12 @@ async fn single_file() {
     );
 
     // ensure the blob has been uploaded
-    assert!(blob_engine.has(&HELLOWORLD_BLOB_DIGEST).await.unwrap());
+    assert!(
+        blob_engine
+            .has(&HELLOWORLD_BLOB_DIGEST, None)
+            .await
+            .unwrap()
+    );
 }
 
 #[cfg(target_family = "unix")]
@@ -119,5 +124,5 @@ async fn complicated() {
     );
 
     // ensure EMPTY_BLOB_CONTENTS has been uploaded
-    assert!(blob_engine.has(&EMPTY_BLOB_DIGEST).await.unwrap());
+    assert!(blob_engine.has(&EMPTY_BLOB_DIGEST, None).await.unwrap());
 }

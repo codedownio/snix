@@ -288,8 +288,8 @@ mod test {
         blob_engine
             .expect_has()
             .once()
-            .with(predicate::eq(&*HELLOWORLD_BLOB_DIGEST))
-            .return_once(|_| Ok(false))
+            .with(predicate::eq(&*HELLOWORLD_BLOB_DIGEST), predicate::always())
+            .return_once(|_, _| Ok(false))
             .in_sequence(&mut seq);
 
         blob_engine
@@ -325,8 +325,8 @@ mod test {
         blob_engine
             .expect_has()
             .once()
-            .with(predicate::eq(&*EMPTY_BLOB_DIGEST))
-            .return_once(|_| Ok(false))
+            .with(predicate::eq(&*EMPTY_BLOB_DIGEST), predicate::always())
+            .return_once(|_, _| Ok(false))
             .in_sequence(&mut seq);
         blob_engine
             .expect_open_write()
@@ -338,8 +338,8 @@ mod test {
         blob_engine
             .expect_has()
             .once()
-            .with(predicate::eq(&*EMPTY_BLOB_DIGEST))
-            .return_once(|_| Ok(true))
+            .with(predicate::eq(&*EMPTY_BLOB_DIGEST), predicate::always())
+            .return_once(|_, _| Ok(true))
             .in_sequence(&mut seq);
         let mut directory_service = MockDirectoryService::new();
         directory_service

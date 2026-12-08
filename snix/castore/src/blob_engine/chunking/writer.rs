@@ -78,18 +78,18 @@ impl<BS: BlobStore> crate::blobstore::Writer for BlobWriterWrapper<BS> {
 
         Span::current().record("blob.digest", blob_digest.to_string());
 
-        if !blob_store
-            .has(&blob_digest)
-            .await
-            .map_err(std::io::Error::other)?
-        {
-            blob_store
-                .put(&blob_digest, blob_meta)
-                .await
-                .map_err(std::io::Error::other)?;
-        } else {
-            tracing::debug!("blob already exists, skipping upload")
+        // A blob stored as one chunk shares that chunk's digest. Where the store resolves such
+        // blobs implicitly there is nothing to persist: the chunk upload already made it exist.
+        if blob_store.single_chunk_blobs_implicit() && blob_meta.is_single_chunk(&blob_digest) {
+            return Ok(blob_digest);
         }
+
+        // No existence check first: the put is idempotent, and checking costs the same round
+        // trip (callers that can skip a whole upload check before they start writing).
+        blob_store
+            .put(&blob_digest, blob_meta)
+            .await
+            .map_err(std::io::Error::other)?;
 
         return Ok(blob_digest);
     }

@@ -41,6 +41,21 @@ pub trait BlobStore: Send + Sync {
 
     /// Persists a [BlobMeta] for the given blob digest.
     async fn put(&self, digest: &B3Digest, blob_meta: BlobMeta) -> Result<(), Error>;
+
+    /// Whether this store resolves single-chunk blobs implicitly: a chunk present in the
+    /// accompanying [ChunkStore] *is* the blob with that same digest (its content hashes to
+    /// it), without a [BlobMeta] having been [put](BlobStore::put) for it, and no blob smaller
+    /// than a writer's minimum chunk size is ever stored as multiple chunks.
+    ///
+    /// When true, [ChunkingBlobEngine] skips the round trips this makes redundant: it checks
+    /// for small blobs in the [ChunkStore] alone, and doesn't put a [BlobMeta] for a
+    /// single-chunk blob.
+    ///
+    /// [ChunkStore]: crate::chunkstore::ChunkStore
+    /// [ChunkingBlobEngine]: crate::blob_engine::ChunkingBlobEngine
+    fn single_chunk_blobs_implicit(&self) -> bool {
+        false
+    }
 }
 
 /// Error returned from all BlobStores.

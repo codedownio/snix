@@ -14,7 +14,8 @@ use crate::B3Digest;
 #[auto_impl(&, &mut, Arc, Box)]
 pub trait BlobEngine: Send + Sync {
     /// Check if the blob with this digest exists.
-    async fn has(&self, digest: &B3Digest) -> Result<bool, Error>;
+    /// An optional size_hint can be specified, allowing some implementations to optimize.
+    async fn has(&self, digest: &B3Digest, size_hint: Option<u64>) -> Result<bool, Error>;
 
     /// Request a blob from the store for reading.
     /// An optional size_hint can be specified, allowing some implementations to optimize.

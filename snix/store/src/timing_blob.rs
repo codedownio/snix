@@ -23,8 +23,12 @@ impl<BE> BlobEngine for TimingBlobEngine<BE>
 where
     BE: BlobEngine,
 {
-    async fn has(&self, digest: &B3Digest) -> Result<bool, blob_engine::Error> {
-        self.0.has(digest).await
+    async fn has(
+        &self,
+        digest: &B3Digest,
+        size_hint: Option<u64>,
+    ) -> Result<bool, blob_engine::Error> {
+        self.0.has(digest, size_hint).await
     }
 
     async fn open_read(
