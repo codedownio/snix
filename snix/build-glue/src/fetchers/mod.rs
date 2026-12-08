@@ -188,8 +188,13 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
         hashed_mirrors: Vec<Url>,
     ) -> Self {
         Self {
+            // Connect and stall timeouts: without them a connection that stalls (rather than
+            // failing) hangs the fetch, and the build waiting on it, forever. The read timeout
+            // resets on every read, so it doesn't bound the size of a download.
             http_client: reqwest::Client::builder()
                 .user_agent(crate::USER_AGENT)
+                .connect_timeout(std::time::Duration::from_secs(30))
+                .read_timeout(std::time::Duration::from_secs(60))
                 .build()
                 .expect("Client::new()"),
             blob_engine,

@@ -25,13 +25,56 @@ use snix_castore::{
     composition::{CompositionContext, ServiceBuilder},
     directoryservice::GRPCDirectoryService,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::io::{self, AsyncRead};
 use tonic::{async_trait, transport::Channel};
 use tracing::{Span, instrument, warn};
 use url::Url;
 
 mod castore_infused;
+
+/// How long establishing a connection to the binary cache may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the binary cache may go without sending anything (response head or body) before
+/// the request is abandoned. It is a stall timeout, not a deadline: it resets on every read, so
+/// a large NAR on a slow link still downloads.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pauses before retrying a lookup or substitution that failed transiently (see
+/// [is_transient]); one more attempt is made after each.
+const RETRY_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
+
+/// Build the HTTP client used to talk to the binary cache. Without these timeouts a connection
+/// that stalls (rather than failing) would hang the request, and whatever waits on it, forever.
+fn build_http_client(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest_middleware::ClientWithMiddleware, Error> {
+    Ok(reqwest_middleware::ClientBuilder::new(
+        reqwest::Client::builder()
+            .user_agent(crate::USER_AGENT)
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .build()
+            .map_err(reqwest_middleware::Error::Reqwest)?,
+    )
+    .with(snix_tracing::propagate::reqwest::tracing_middleware())
+    .build())
+}
+
+/// Whether a failed request is worth repeating: the network or the remote misbehaved, as
+/// opposed to the cache answering with something we won't accept (bad signature, hash
+/// mismatch, unparseable narinfo), which a retry can't change.
+fn is_transient(err: &pathinfoservice::Error) -> bool {
+    match err.downcast_ref::<Error>() {
+        Some(Error::Reqwest(_) | Error::DecodeBody(_) | Error::IngestNAR(_)) => true,
+        Some(Error::FailedToRequestNARInfo(status) | Error::FailedToRequestNAR(status)) => {
+            status.is_server_error()
+                || *status == StatusCode::TOO_MANY_REQUESTS
+                || *status == StatusCode::REQUEST_TIMEOUT
+        }
+        _ => false,
+    }
+}
 
 /// NixHTTPPathInfoService acts as a bridge in between the Nix HTTP Binary cache
 /// protocol provided by Nix binary caches such as cache.nixos.org, and the Snix
@@ -52,6 +95,8 @@ pub struct NixHTTPPathInfoService<BS, CS, DS> {
     instance_name: String,
     base_url: url::Url,
     http_client: reqwest_middleware::ClientWithMiddleware,
+    /// See [RETRY_BACKOFF].
+    retry_backoff: Vec<Duration>,
 
     directory_service: DS,
 
@@ -183,14 +228,8 @@ where
                 }
                 base_url
             },
-            http_client: reqwest_middleware::ClientBuilder::new(
-                reqwest::Client::builder()
-                    .user_agent(crate::USER_AGENT)
-                    .build()
-                    .map_err(reqwest_middleware::Error::Reqwest)?,
-            )
-            .with(snix_tracing::propagate::reqwest::tracing_middleware())
-            .build(),
+            http_client: build_http_client(CONNECT_TIMEOUT, READ_TIMEOUT)?,
+            retry_backoff: RETRY_BACKOFF.to_vec(),
             blob_engine,
             directory_service,
 
@@ -232,6 +271,8 @@ pub enum Error {
     ParseNARInfo(nix_compat::narinfo::Error),
     #[error("no valid signature found")]
     NoValidSignature,
+    #[error("failed to request NARInfo, status {0}")]
+    FailedToRequestNARInfo(reqwest::StatusCode),
     #[error("failed to request NAR, status {0}")]
     FailedToRequestNAR(reqwest::StatusCode),
     #[error("unsupported NAR compression: {0}")]
@@ -254,8 +295,7 @@ pub enum Error {
     ListNotSupported,
 }
 
-#[async_trait]
-impl<BS, CS, DS> PathInfoService for NixHTTPPathInfoService<BS, CS, DS>
+impl<BS, CS, DS> NixHTTPPathInfoService<BS, CS, DS>
 where
     BS: BlobStore + Send + Sync + Clone + 'static,
     CS: ChunkStore + Send + Sync + Clone + 'static,
@@ -267,7 +307,7 @@ where
         narinfo.url=tracing::field::Empty,
         nar.url=tracing::field::Empty,
     ))]
-    async fn get(&self, digest: [u8; 20]) -> Result<Option<PathInfo>, pathinfoservice::Error> {
+    async fn get_once(&self, digest: [u8; 20]) -> Result<Option<PathInfo>, pathinfoservice::Error> {
         let narinfo_url = self.derive_narinfo_url(digest)?;
 
         let span = Span::current();
@@ -285,6 +325,9 @@ where
         // when querying nix-cache.s3.amazonaws.com directly, rather than cache.nixos.org.
         if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::FORBIDDEN {
             return Ok(None);
+        }
+        if !resp.status().is_success() {
+            Err(Error::FailedToRequestNARInfo(resp.status()))?;
         }
 
         let narinfo_str = resp.text().await.map_err(Error::DecodeBody)?;
@@ -426,7 +469,7 @@ where
         instance_name=%self.instance_name,
         narinfo.url=tracing::field::Empty,
     ))]
-    async fn has(&self, digest: [u8; 20]) -> Result<bool, pathinfoservice::Error> {
+    async fn has_once(&self, digest: [u8; 20]) -> Result<bool, pathinfoservice::Error> {
         let narinfo_url = self.derive_narinfo_url(digest)?;
 
         let span = Span::current();
@@ -444,8 +487,52 @@ where
         // when querying nix-cache.s3.amazonaws.com directly, rather than cache.nixos.org.
         if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::FORBIDDEN {
             Ok(false)
+        } else if !resp.status().is_success() {
+            Err(Error::FailedToRequestNARInfo(resp.status()))?
         } else {
             Ok(true)
+        }
+    }
+}
+
+#[async_trait]
+impl<BS, CS, DS> PathInfoService for NixHTTPPathInfoService<BS, CS, DS>
+where
+    BS: BlobStore + Send + Sync + Clone + 'static,
+    CS: ChunkStore + Send + Sync + Clone + 'static,
+    DS: DirectoryService + Send + Sync + Clone + 'static,
+{
+    async fn get(&self, digest: [u8; 20]) -> Result<Option<PathInfo>, pathinfoservice::Error> {
+        // Substitution is idempotent (everything it writes is content-addressed), so a transient
+        // failure anywhere in it, including midway through the NAR, is retried from the start.
+        let mut backoff = self.retry_backoff.iter();
+        loop {
+            match self.get_once(digest).await {
+                Err(err) if is_transient(&err) => match backoff.next() {
+                    Some(pause) => {
+                        warn!(%err, ?pause, "substitution failed transiently, retrying");
+                        tokio::time::sleep(*pause).await;
+                    }
+                    None => return Err(err),
+                },
+                res => return res,
+            }
+        }
+    }
+
+    async fn has(&self, digest: [u8; 20]) -> Result<bool, pathinfoservice::Error> {
+        let mut backoff = self.retry_backoff.iter();
+        loop {
+            match self.has_once(digest).await {
+                Err(err) if is_transient(&err) => match backoff.next() {
+                    Some(pause) => {
+                        warn!(%err, ?pause, "narinfo lookup failed transiently, retrying");
+                        tokio::time::sleep(*pause).await;
+                    }
+                    None => return Err(err),
+                },
+                res => return res,
+            }
         }
     }
 
@@ -564,9 +651,100 @@ impl ServiceBuilder for NixHTTPPathInfoServiceConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{NixHTTPPathInfoServiceConfig, NixHTTPPathInfoServiceParams};
+    use super::{
+        NixHTTPPathInfoService, NixHTTPPathInfoServiceConfig, NixHTTPPathInfoServiceParams,
+        build_http_client,
+    };
+    use crate::pathinfoservice::PathInfoService;
     use rstest::rstest;
+    use snix_castore::{
+        blobstore::memory::MemoryBlobStore, chunkstore::memory::MemoryChunkStore,
+        directoryservice::MemoryDirectoryService,
+    };
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use url::Url;
+
+    /// A service pointed at `addr`, with timeouts and backoff short enough for a test.
+    fn service_for(
+        addr: std::net::SocketAddr,
+    ) -> NixHTTPPathInfoService<
+        Arc<MemoryBlobStore>,
+        Arc<MemoryChunkStore>,
+        Arc<MemoryDirectoryService>,
+    > {
+        let url: Url = format!("nix+http://{addr}").parse().unwrap();
+        let mut svc = NixHTTPPathInfoService::try_build(
+            "test".to_string(),
+            url.try_into().unwrap(),
+            Arc::new(MemoryBlobStore::default()),
+            Arc::new(MemoryChunkStore::default()),
+            Arc::new(MemoryDirectoryService::default()),
+        )
+        .unwrap();
+        svc.http_client =
+            build_http_client(Duration::from_millis(500), Duration::from_millis(300)).unwrap();
+        svc.retry_backoff = vec![Duration::from_millis(10), Duration::from_millis(10)];
+        svc
+    }
+
+    /// A binary cache that accepts the connection and then never answers must fail the lookup
+    /// (after the retries), not hang it forever.
+    #[tokio::test]
+    async fn stalled_cache_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = accepted.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                held.push(sock); // keep it open, say nothing
+            }
+        });
+
+        let svc = service_for(addr);
+        let res = tokio::time::timeout(Duration::from_secs(20), svc.get([0u8; 20]))
+            .await
+            .expect("get must not hang on a stalled cache");
+        assert!(res.is_err(), "a stalled cache is an error: {res:?}");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            3,
+            "one attempt plus two retries"
+        );
+    }
+
+    /// A transient failure (here a 503) is retried, and the retry's answer is what's returned.
+    #[tokio::test]
+    async fn transient_failure_is_retried() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                sock.write_all(response.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+        });
+
+        let svc = service_for(addr);
+        let res = svc.get([0u8; 20]).await.expect("the retry succeeds");
+        assert!(res.is_none(), "the retry's 404 means not found");
+    }
 
     #[rstest]
     /// Correct Scheme for the cache.nixos.org binary cache.
