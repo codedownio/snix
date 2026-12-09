@@ -176,6 +176,17 @@ where
     }
 }
 
+/// Files smaller than this, in bytes, are read into memory and uploaded in one piece rather
+/// than streamed through a writer. Up to 50 files are in flight at once (see
+/// [dir_entries_to_ingestion_stream]), which bounds the memory this takes.
+const IN_MEMORY_UPLOAD_THRESHOLD: u64 = 1024 * 1024;
+
+/// A file opened for upload: already read if it is small, or else still to be streamed.
+enum Opened {
+    Contents(Vec<u8>),
+    File(std::fs::File, u64),
+}
+
 /// Uploads the file at the provided [std::path::Path] to the [BlobEngine].
 #[instrument(skip_all, fields(blob.path=%path.as_ref().display()), err)]
 async fn upload_blob<BE, P>(
@@ -192,16 +203,54 @@ where
     progress_span.pb_start();
     progress_span.pb_set_message(&format!("Uploading blob at {:?}", path.as_ref()));
 
-    let file = tokio::fs::File::open(path.as_ref())
-        .await
-        .map_err(|e| Error::BlobRead(path.as_ref().to_path_buf(), e))?;
+    // Open the file, and if it comfortably fits in memory read it whole right away: that is one
+    // trip to the blocking pool for a small file, instead of one each to open, stat, read and
+    // close it.
+    let opened = tokio::task::spawn_blocking({
+        let path = path.as_ref().to_path_buf();
+        move || {
+            let mut file =
+                std::fs::File::open(&path).map_err(|e| Error::BlobRead(path.clone(), e))?;
+            let len = file
+                .metadata()
+                .map_err(|e| Error::Stat(path.clone(), e))?
+                .len();
 
-    let metadata = file
-        .metadata()
-        .await
-        .map_err(|e| Error::Stat(path.as_ref().to_path_buf(), e))?;
+            if len < IN_MEMORY_UPLOAD_THRESHOLD {
+                use std::io::Read;
 
-    progress_span.pb_set_length(metadata.len());
+                let mut contents = Vec::with_capacity(len as usize);
+                file.read_to_end(&mut contents)
+                    .map_err(|e| Error::BlobRead(path, e))?;
+                Ok(Opened::Contents(contents))
+            } else {
+                Ok(Opened::File(file, len))
+            }
+        }
+    })
+    .await
+    .map_err(|e| Error::BlobRead(path.as_ref().to_path_buf(), std::io::Error::other(e)))??;
+
+    let (file, len) = match opened {
+        // The contents are handed over in one piece, which lets the engine chunk and upload
+        // them where they lie. A writer per file costs far more than the upload itself when
+        // ingesting many small files.
+        Opened::Contents(contents) => {
+            progress_span.pb_set_length(contents.len() as u64);
+            if let Some(reference_scanner) = reference_scanner {
+                reference_scanner.scan(&contents);
+            }
+            progress_span.pb_inc(contents.len() as u64);
+
+            return blob_engine
+                .put(contents.into())
+                .await
+                .map_err(|e| Error::BlobFinalize(path.as_ref().to_path_buf(), e));
+        }
+        Opened::File(file, len) => (tokio::fs::File::from_std(file), len),
+    };
+
+    progress_span.pb_set_length(len);
     let reader = InspectReader::new(file, |d| {
         progress_span.pb_inc(d.len() as u64);
     });
@@ -244,4 +293,63 @@ pub enum Error {
     // TODO: proper error for blob finalize
     #[error("unable to finalize blob {0}: {1}")]
     BlobFinalize(std::path::PathBuf, std::io::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::{IN_MEMORY_UPLOAD_THRESHOLD, ingest_path};
+    use crate::{
+        B3Digest, Node,
+        blob_engine::BlobEngine,
+        utils::{gen_test_blob_engine, gen_test_directory_service},
+    };
+
+    /// A file ingests to the digest of its contents and reads back the same, whether it is
+    /// small enough to be uploaded from memory or large enough to be streamed.
+    #[tokio::test]
+    async fn ingest_files_on_both_sides_of_the_in_memory_threshold() {
+        let threshold = IN_MEMORY_UPLOAD_THRESHOLD as usize;
+        let blob_engine = gen_test_blob_engine();
+        let directory_service = gen_test_directory_service();
+        let tmpdir = tempfile::tempdir().unwrap();
+
+        for size in [0, 1, threshold - 1, threshold, threshold * 3 + 17] {
+            let contents: Vec<u8> = (0..size as u32)
+                .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+                .collect();
+            let path = tmpdir.path().join(format!("file-{size}"));
+            std::fs::write(&path, &contents).unwrap();
+
+            let node = ingest_path::<_, _, _, &[u8]>(&blob_engine, &directory_service, &path, None)
+                .await
+                .unwrap();
+
+            let Node::File {
+                digest,
+                size: node_size,
+                ..
+            } = node
+            else {
+                panic!("expected a file node for {size} bytes, got {node:?}");
+            };
+            assert_eq!(node_size, size as u64);
+            assert_eq!(digest, B3Digest::from(blake3::hash(&contents)));
+
+            let mut read_back = Vec::new();
+            blob_engine
+                .open_read(&digest, Some(node_size))
+                .await
+                .unwrap()
+                .expect("blob must exist")
+                .read_to_end(&mut read_back)
+                .await
+                .unwrap();
+            assert!(
+                read_back == contents,
+                "{size} bytes must read back the same"
+            );
+        }
+    }
 }
