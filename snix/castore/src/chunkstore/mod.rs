@@ -37,6 +37,18 @@ pub trait ChunkStore: Send + Sync {
     async fn has(&self, digest: &B3Digest) -> Result<bool, Error>;
     /// Upload a Chunk, returns its [B3Digest].
     async fn put(&self, chunk: Chunk) -> Result<B3Digest, Error>;
+
+    /// The average chunk size, in bytes, this store would like writers to cut blobs into, if
+    /// it has a preference. [ChunkingBlobEngine] uses it in place of its own default.
+    ///
+    /// Each chunk is a request to the store, so a store where requests are expensive relative
+    /// to bytes (a remote one, or one on object storage) is better served by larger chunks than
+    /// a local one, at the cost of coarser deduplication.
+    ///
+    /// [ChunkingBlobEngine]: crate::blob_engine::ChunkingBlobEngine
+    fn preferred_avg_chunk_size(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Registers the builtin [ChunkStore] implementations with the given [Registry].

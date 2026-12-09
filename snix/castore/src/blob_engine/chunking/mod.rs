@@ -30,10 +30,20 @@ pub struct ChunkingBlobEngine<BS, CS> {
     #[builder(default = 32)]
     upload_concurrency: usize,
 
-    /// The average chunk size to use when chunking writes.
+    /// The average chunk size to use when chunking writes, unless the [ChunkStore] states a
+    /// preference (see [ChunkStore::preferred_avg_chunk_size]).
     /// Uses half of that as minimum, and double as maximum.
     #[builder(default=256 * 1024)]
     avg_chunk_size: u32,
+}
+
+impl<BS, CS: ChunkStore> ChunkingBlobEngine<BS, CS> {
+    /// The average chunk size in effect: the chunk store's preference, or else our own.
+    fn avg_chunk_size(&self) -> u32 {
+        self.chunk_store
+            .preferred_avg_chunk_size()
+            .unwrap_or(self.avg_chunk_size)
+    }
 }
 
 #[async_trait]
@@ -48,7 +58,7 @@ where
         // exactly if its chunk does, so the chunk store alone can answer.
         if self.blob_store.single_chunk_blobs_implicit()
             && let Some(size_hint) = size_hint
-            && size_hint < (self.avg_chunk_size as u64) / 2
+            && size_hint < (self.avg_chunk_size() as u64) / 2
         {
             return Ok(self
                 .chunk_store
@@ -73,7 +83,7 @@ where
         // check chunk_store first before falling back to blob_store.
         // We still need to check there as chunking parameters might have changed.
         if let Some(size_hint) = size_hint
-            && size_hint < (self.avg_chunk_size as u64) / 2
+            && size_hint < (self.avg_chunk_size() as u64) / 2
             && let Some(chunk) = self
                 .chunk_store
                 .get(digest)
@@ -100,7 +110,7 @@ where
     async fn open_write<'a>(&'a self) -> Box<dyn crate::blobstore::Writer + 'a> {
         let blob_writer = BlobWriter::new(
             self.chunk_store.clone(),
-            self.avg_chunk_size,
+            self.avg_chunk_size(),
             self.upload_concurrency,
         );
 

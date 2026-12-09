@@ -22,9 +22,18 @@ pub struct GrpcChunkStore<T> {
     /// The internal reference to a gRPC client.
     /// Cloning it is cheap, and it internally handles concurrent requests.
     client: proto::chunk_store_service_client::ChunkStoreServiceClient<T>,
+    /// See [ChunkStore::preferred_avg_chunk_size].
+    preferred_avg_chunk_size: Option<u32>,
 }
 
 impl<T> GrpcChunkStore<T> {
+    /// Set the average chunk size writers should use with this store
+    /// (see [ChunkStore::preferred_avg_chunk_size]).
+    pub fn with_preferred_avg_chunk_size(mut self, avg_chunk_size: Option<u32>) -> Self {
+        self.preferred_avg_chunk_size = avg_chunk_size;
+        self
+    }
+
     /// construct a [GrpcChunkStore] from a [proto::chunk_store_service_client::ChunkStoreServiceClient].
     pub fn from_client(
         instance_name: String,
@@ -33,6 +42,7 @@ impl<T> GrpcChunkStore<T> {
         Self {
             instance_name,
             client,
+            preferred_avg_chunk_size: None,
         }
     }
 }
@@ -134,6 +144,10 @@ where
 
         Ok(chunk_digest)
     }
+
+    fn preferred_avg_chunk_size(&self) -> Option<u32> {
+        self.preferred_avg_chunk_size
+    }
 }
 
 /// Configuration for a [GrpcChunkStore].
@@ -141,12 +155,48 @@ where
 #[serde(deny_unknown_fields)]
 pub struct GRPCChunkStoreConfig {
     url: url::Url,
+    /// The average chunk size, in bytes, writers should cut blobs into for this store
+    /// (see [ChunkStore::preferred_avg_chunk_size]). In URL form, this is the
+    /// `avg-chunk-size=<bytes>` query parameter.
+    #[serde(default)]
+    avg_chunk_size: Option<u32>,
+}
+
+/// URL query parameter setting [GRPCChunkStoreConfig::avg_chunk_size].
+const AVG_CHUNK_SIZE_PARAM: &str = "avg-chunk-size";
+
+/// The range of average chunk sizes the chunker supports (it also uses half and double the
+/// average, as minimum and maximum chunk size).
+const AVG_CHUNK_SIZE_RANGE: std::ops::RangeInclusive<u32> = 1024..=4 * 1024 * 1024;
+
+fn check_avg_chunk_size(
+    avg_chunk_size: Option<u32>,
+) -> Result<Option<u32>, Box<dyn std::error::Error + Send + Sync>> {
+    match avg_chunk_size {
+        Some(size) if !AVG_CHUNK_SIZE_RANGE.contains(&size) => Err(format!(
+            "{AVG_CHUNK_SIZE_PARAM} must be between {} and {} bytes",
+            AVG_CHUNK_SIZE_RANGE.start(),
+            AVG_CHUNK_SIZE_RANGE.end()
+        ))?,
+        other => Ok(other),
+    }
 }
 
 impl TryFrom<url::Url> for GRPCChunkStoreConfig {
     type Error = Box<dyn std::error::Error + Send + Sync>;
     fn try_from(url: url::Url) -> Result<Self, Self::Error> {
-        Ok(GRPCChunkStoreConfig { url })
+        let mut avg_chunk_size = None;
+        for (k, v) in url.query_pairs() {
+            if k == AVG_CHUNK_SIZE_PARAM {
+                avg_chunk_size = Some(v.parse::<u32>().map_err(|e| {
+                    format!("{AVG_CHUNK_SIZE_PARAM} must be a number of bytes: {e}")
+                })?);
+            }
+        }
+        Ok(GRPCChunkStoreConfig {
+            url,
+            avg_chunk_size: check_avg_chunk_size(avg_chunk_size)?,
+        })
     }
 }
 
@@ -162,10 +212,10 @@ impl ServiceBuilder for GRPCChunkStoreConfig {
             crate::tonic::channel_from_url(&self.url).await?,
             snix_tracing::propagate::tonic::send_trace,
         );
-        Ok(Arc::new(GrpcChunkStore::from_client(
-            instance_name.to_string(),
-            client,
-        )))
+        Ok(Arc::new(
+            GrpcChunkStore::from_client(instance_name.to_string(), client)
+                .with_preferred_avg_chunk_size(check_avg_chunk_size(self.avg_chunk_size)?),
+        ))
     }
 }
 
@@ -190,5 +240,29 @@ enum Error {
 impl From<Error> for super::Error {
     fn from(value: Error) -> Self {
         super::Error(Box::new(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GRPCChunkStoreConfig;
+
+    #[test]
+    fn avg_chunk_size_url_param() {
+        let parse = |s: &str| GRPCChunkStoreConfig::try_from(url::Url::parse(s).unwrap());
+
+        assert_eq!(
+            parse("grpc+http://[::1]:8000").unwrap().avg_chunk_size,
+            None
+        );
+        assert_eq!(
+            parse("grpc+http://[::1]:8000?avg-chunk-size=1048576")
+                .unwrap()
+                .avg_chunk_size,
+            Some(1024 * 1024)
+        );
+        assert!(parse("grpc+http://[::1]:8000?avg-chunk-size=big").is_err());
+        assert!(parse("grpc+http://[::1]:8000?avg-chunk-size=1").is_err());
+        assert!(parse("grpc+http://[::1]:8000?avg-chunk-size=1073741824").is_err());
     }
 }
