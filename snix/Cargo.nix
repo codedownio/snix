@@ -13002,6 +13002,7 @@ rec {
           "cty" = [ "dep:cty" ];
           "extended" = [ "cty" ];
         };
+        resolvedDefaultFeatures = [ "no_thp" ];
       };
       "libredox" = rec {
         crateName = "libredox";
@@ -13475,7 +13476,7 @@ rec {
           "v2" = [ "libmimalloc-sys/v2" ];
           "win_direct_tls" = [ "libmimalloc-sys/win_direct_tls" ];
         };
-        resolvedDefaultFeatures = [ "default" ];
+        resolvedDefaultFeatures = [ "default" "no_thp" ];
       };
       "mime" = rec {
         crateName = "mime";
@@ -14498,6 +14499,7 @@ rec {
           {
             name = "mimalloc";
             packageId = "mimalloc";
+            features = [ "no_thp" ];
           }
           {
             name = "mockall";
@@ -23850,6 +23852,7 @@ rec {
           {
             name = "mimalloc";
             packageId = "mimalloc";
+            features = [ "no_thp" ];
           }
           {
             name = "snix-build";
@@ -24134,6 +24137,7 @@ rec {
           {
             name = "mimalloc";
             packageId = "mimalloc";
+            features = [ "no_thp" ];
           }
           {
             name = "nix-compat";
@@ -24182,6 +24186,7 @@ rec {
             name = "mimalloc";
             packageId = "mimalloc";
             optional = true;
+            features = [ "no_thp" ];
           }
           {
             name = "rnix";
@@ -24310,6 +24315,7 @@ rec {
           {
             name = "mimalloc";
             packageId = "mimalloc";
+            features = [ "no_thp" ];
           }
           {
             name = "nar-bridge";
@@ -24401,6 +24407,7 @@ rec {
           {
             name = "mimalloc";
             packageId = "mimalloc";
+            features = [ "no_thp" ];
           }
           {
             name = "nix-compat";
@@ -24519,6 +24526,7 @@ rec {
           {
             name = "mimalloc";
             packageId = "mimalloc";
+            features = [ "no_thp" ];
           }
           {
             name = "nix-compat";
@@ -24832,6 +24840,7 @@ rec {
           {
             name = "mimalloc";
             packageId = "mimalloc";
+            features = [ "no_thp" ];
           }
           {
             name = "pretty_assertions";
@@ -25063,6 +25072,7 @@ rec {
           {
             name = "mimalloc";
             packageId = "mimalloc";
+            features = [ "no_thp" ];
           }
           {
             name = "nix";

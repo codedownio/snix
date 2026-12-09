@@ -103,7 +103,7 @@ lexical-core = "0.8.5"
 libc = "0.2.158"
 lru = "0.12.4"
 md-5 = "0.10.6"
-mimalloc = "0.1.43"
+mimalloc = { version = "0.1.43", features = ["no_thp"] }
 mockall = "0.15.0"
 nix = "0.27.1"
 nom = "8.0"
