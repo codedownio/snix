@@ -120,34 +120,70 @@ where
 
     #[tracing::instrument(skip_all, err, fields(blob.size = data.len()))]
     async fn put(&self, data: bytes::Bytes) -> std::io::Result<B3Digest> {
-        // A blob below the chunker's minimum chunk size always comes out as exactly one chunk
-        // (itself), so upload it as that directly. Going through a writer would set up a pipe,
-        // an upload task and a chunker with a maximum-chunk-sized buffer for each such blob,
-        // which dominates the cost of ingesting many small files.
-        // (The empty blob has no chunks at all, and is left to the writer.)
-        if data.is_empty() || data.len() as u64 >= (self.avg_chunk_size() as u64) / 2 {
-            use tokio::io::AsyncWriteExt;
+        use futures::{StreamExt, TryStreamExt};
 
-            let mut writer = self.open_write().await;
-            writer.write_all(&data).await?;
-            return writer.close().await;
+        // The empty blob has no chunks at all, and is left to the writer.
+        if data.is_empty() {
+            return self.open_write().await.close().await;
         }
 
-        let size = data.len() as u64;
-        let digest = self
-            .chunk_store
-            .put(Chunk::from(data))
+        // The data is already in memory, so cut it into chunks where it lies and upload those
+        // as slices of it. Going through a writer instead would, for each blob, set up a pipe,
+        // an upload task and a chunker with a maximum-chunk-sized buffer, and copy every byte
+        // through all three, which dominates the cost of ingesting many files.
+        // The chunker and its parameters are the writer's, so the cut points are the same.
+        let avg_chunk_size = self.avg_chunk_size();
+        let cuts: Vec<(usize, usize)> = if (data.len() as u64) < (avg_chunk_size as u64) / 2 {
+            // Below the minimum chunk size: always exactly one chunk.
+            vec![(0, data.len())]
+        } else {
+            fastcdc::v2020::FastCDC::new(
+                &data,
+                avg_chunk_size / 2,
+                avg_chunk_size,
+                avg_chunk_size * 2,
+            )
+            .map(|cut| (cut.offset, cut.length))
+            .collect()
+        };
+
+        let chunk_digests_sizes: Vec<(B3Digest, u64)> = futures::stream::iter(cuts)
+            .map(|(offset, length)| {
+                let chunk = Chunk::from(data.slice(offset..offset + length));
+                let chunk_store = &self.chunk_store;
+                async move {
+                    let chunk_digest = chunk_store
+                        .put(chunk)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    Ok::<_, std::io::Error>((chunk_digest, length as u64))
+                }
+            })
+            .buffered(self.upload_concurrency)
+            .try_collect()
+            .await?;
+
+        // A blob stored as one chunk shares that chunk's digest, and needs nothing persisted
+        // where the store resolves such blobs implicitly.
+        let blob_digest = match chunk_digests_sizes.as_slice() {
+            [(chunk_digest, _)] => {
+                if self.blob_store.single_chunk_blobs_implicit() {
+                    return Ok(*chunk_digest);
+                }
+                *chunk_digest
+            }
+            _ => blake3::hash(&data).into(),
+        };
+
+        self.blob_store
+            .put(
+                &blob_digest,
+                BlobMeta::from_digests_and_sizes(chunk_digests_sizes),
+            )
             .await
             .map_err(std::io::Error::other)?;
 
-        if !self.blob_store.single_chunk_blobs_implicit() {
-            self.blob_store
-                .put(&digest, BlobMeta::from_digests_and_sizes([(digest, size)]))
-                .await
-                .map_err(std::io::Error::other)?;
-        }
-
-        Ok(digest)
+        Ok(blob_digest)
     }
 }
 
@@ -309,17 +345,25 @@ mod tests {
         );
     }
 
-    /// `put` of a blob large enough to be chunked, or of the empty blob, gives the same result
-    /// as writing it.
+    /// `put` of a blob large enough to be chunked cuts it into the same chunks as writing it
+    /// does, and `put` of the empty blob gives the empty blob.
     #[tokio::test]
     async fn put_large_and_empty_blobs_match_a_writer() {
-        let (engine, _) = engine(false, 512);
         let data: Vec<u8> = (0..64 * 1024u32).flat_map(|i| i.to_le_bytes()).collect();
 
-        let written = write(&engine, &data).await;
-        assert_eq!(engine.put(data.into()).await.unwrap(), written);
+        let (writing, written_to) = engine(false, 512);
+        let written = write(&writing, &data).await;
+
+        let (putting, put_to) = engine(false, 512);
+        let put = putting.put(data.into()).await.unwrap();
+
+        assert_eq!(put, written);
+        let meta = put_to.inner.get(&put).await.unwrap().unwrap();
+        assert_eq!(meta, written_to.inner.get(&written).await.unwrap().unwrap());
+        assert!(!meta.is_single_chunk(&put));
+
         assert_eq!(
-            engine.put(bytes::Bytes::new()).await.unwrap(),
+            putting.put(bytes::Bytes::new()).await.unwrap(),
             B3Digest::EMPTY
         );
     }

@@ -36,7 +36,10 @@ impl BlobWriter {
         avg_chunk_size: u32,
         upload_concurrency: usize,
     ) -> Self {
-        let (reader, writer) = tokio::io::simplex(1024 * 1024 * 10);
+        // The pipe only has to keep the chunker fed. Anything beyond a chunk or so would just be
+        // a second copy of the data waiting in memory whenever uploads are slower than the
+        // source, per writer.
+        let (reader, writer) = tokio::io::simplex(avg_chunk_size as usize * 2);
 
         let upload_task = tokio::task::spawn(async move {
             let mut blob_hasher = blake3::Hasher::new();
