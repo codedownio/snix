@@ -30,6 +30,19 @@ pub trait BlobEngine: Send + Sync {
     /// implements [tokio::io::AsyncWrite] and has a `close` method to finalize
     /// the blob and get its digest.
     async fn open_write<'a>(&'a self) -> Box<dyn crate::blobstore::Writer + 'a>;
+
+    /// Writes a blob whose whole contents are already in memory, returning its digest.
+    ///
+    /// Equivalent to writing `data` through [BlobEngine::open_write], which is what the
+    /// default implementation does. An implementation can do better when it knows the
+    /// size upfront, e.g. skip chunking machinery for a blob too small to be chunked.
+    async fn put(&self, data: bytes::Bytes) -> std::io::Result<B3Digest> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut writer = self.open_write().await;
+        writer.write_all(&data).await?;
+        writer.close().await
+    }
 }
 
 #[derive(thiserror::Error, Debug)]

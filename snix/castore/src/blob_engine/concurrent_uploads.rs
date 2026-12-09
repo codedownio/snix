@@ -1,9 +1,6 @@
 //! Concurrent blob uploads.
 
-use std::{
-    io::{Cursor, Write},
-    sync::Arc,
-};
+use std::{io::Write, sync::Arc};
 
 use tokio::{
     io::AsyncRead,
@@ -126,7 +123,6 @@ where
             self.upload_tasks.spawn({
                 let blob_engine = self.blob_engine.clone();
                 let path = path.to_owned();
-                let r = Cursor::new(buffer);
                 async move {
                     // We know the blob digest already, check it exists before sending it.
                     if blob_engine
@@ -138,8 +134,11 @@ where
                         return Ok(());
                     }
 
-                    let uploaded_digest =
-                        upload_blob(&blob_engine, &path, expected_size, r).await?;
+                    // The whole blob is in memory, so hand it over in one piece.
+                    let uploaded_digest = blob_engine
+                        .put(buffer.into())
+                        .await
+                        .map_err(|e| Error::BlobFinalize(path.clone(), e))?;
 
                     assert_eq!(uploaded_digest, digest, "Snix bug: blob digest mismatch");
 

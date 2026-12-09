@@ -4,8 +4,8 @@ use typed_builder::TypedBuilder;
 use crate::{
     B3Digest,
     blob_engine::BlobEngine,
-    blobstore::{self, BlobReader, BlobStore, BlobWriter},
-    chunkstore::{self, ChunkStore},
+    blobstore::{self, BlobMeta, BlobReader, BlobStore, BlobWriter},
+    chunkstore::{self, Chunk, ChunkStore},
 };
 
 mod writer;
@@ -116,6 +116,38 @@ where
 
         Box::new(BlobWriterWrapper::new(blob_writer, &self.blob_store))
             as Box<dyn crate::blobstore::Writer>
+    }
+
+    #[tracing::instrument(skip_all, err, fields(blob.size = data.len()))]
+    async fn put(&self, data: bytes::Bytes) -> std::io::Result<B3Digest> {
+        // A blob below the chunker's minimum chunk size always comes out as exactly one chunk
+        // (itself), so upload it as that directly. Going through a writer would set up a pipe,
+        // an upload task and a chunker with a maximum-chunk-sized buffer for each such blob,
+        // which dominates the cost of ingesting many small files.
+        // (The empty blob has no chunks at all, and is left to the writer.)
+        if data.is_empty() || data.len() as u64 >= (self.avg_chunk_size() as u64) / 2 {
+            use tokio::io::AsyncWriteExt;
+
+            let mut writer = self.open_write().await;
+            writer.write_all(&data).await?;
+            return writer.close().await;
+        }
+
+        let size = data.len() as u64;
+        let digest = self
+            .chunk_store
+            .put(Chunk::from(data))
+            .await
+            .map_err(std::io::Error::other)?;
+
+        if !self.blob_store.single_chunk_blobs_implicit() {
+            self.blob_store
+                .put(&digest, BlobMeta::from_digests_and_sizes([(digest, size)]))
+                .await
+                .map_err(std::io::Error::other)?;
+        }
+
+        Ok(digest)
     }
 }
 
@@ -235,6 +267,61 @@ mod tests {
         assert_eq!(digest, *HELLOWORLD_BLOB_DIGEST);
         assert_eq!(blob_store.has_calls.load(Ordering::SeqCst), 0);
         assert_eq!(blob_store.put_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// `put` of a small blob stores it as one chunk and registers it, same as writing it would.
+    #[tokio::test]
+    async fn put_small_blob() {
+        let (engine, blob_store) = engine(false, 256 * 1024);
+        let digest = engine
+            .put(bytes::Bytes::from_static(HELLOWORLD_BLOB_CONTENTS))
+            .await
+            .unwrap();
+
+        assert_eq!(digest, *HELLOWORLD_BLOB_DIGEST);
+        assert_eq!(blob_store.put_calls.load(Ordering::SeqCst), 1);
+        assert!(engine.has(&digest, None).await.unwrap());
+
+        let mut read = Vec::new();
+        let mut reader = engine.open_read(&digest, None).await.unwrap().unwrap();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut read)
+            .await
+            .unwrap();
+        assert_eq!(read, HELLOWORLD_BLOB_CONTENTS);
+    }
+
+    /// `put` of a small blob into an implicit store is the chunk upload and nothing else.
+    #[tokio::test]
+    async fn put_small_blob_implicit() {
+        let (engine, blob_store) = engine(true, 256 * 1024);
+        let digest = engine
+            .put(bytes::Bytes::from_static(HELLOWORLD_BLOB_CONTENTS))
+            .await
+            .unwrap();
+
+        assert_eq!(digest, *HELLOWORLD_BLOB_DIGEST);
+        assert_eq!(blob_store.put_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            engine
+                .has(&digest, Some(HELLOWORLD_BLOB_CONTENTS.len() as u64))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// `put` of a blob large enough to be chunked, or of the empty blob, gives the same result
+    /// as writing it.
+    #[tokio::test]
+    async fn put_large_and_empty_blobs_match_a_writer() {
+        let (engine, _) = engine(false, 512);
+        let data: Vec<u8> = (0..64 * 1024u32).flat_map(|i| i.to_le_bytes()).collect();
+
+        let written = write(&engine, &data).await;
+        assert_eq!(engine.put(data.into()).await.unwrap(), written);
+        assert_eq!(
+            engine.put(bytes::Bytes::new()).await.unwrap(),
+            B3Digest::EMPTY
+        );
     }
 
     /// A blob that ends up as several chunks is still registered in an implicit store, and a

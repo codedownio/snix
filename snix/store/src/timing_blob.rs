@@ -39,6 +39,14 @@ where
         self.0.open_read(digest, size_hint).await
     }
 
+    async fn put(&self, data: bytes::Bytes) -> std::io::Result<B3Digest> {
+        let t = Instant::now();
+        let _wall = perf_stats::WRITE_WALL.enter();
+        let r = self.0.put(data).await;
+        perf_stats::WRITE.record(t);
+        r
+    }
+
     async fn open_write<'a>(&'a self) -> Box<dyn Writer + 'a> {
         Box::new(TimingBlobWriter {
             inner: self.0.open_write().await,

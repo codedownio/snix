@@ -253,15 +253,14 @@ mod test {
     use mockall::predicate;
     use nix_compat::nixhash::{CAHash, NixHash};
     use rstest::*;
+    use snix_castore::Node;
     use snix_castore::blob_engine::MockBlobEngine;
-    use snix_castore::blobstore::MockWriter;
     use snix_castore::directoryservice::{MockDirectoryPutter, MockDirectoryService};
     use snix_castore::fixtures::{
         DIRECTORY_COMPLICATED, DIRECTORY_WITH_KEEP, EMPTY_BLOB_DIGEST, HELLOWORLD_BLOB_CONTENTS,
         HELLOWORLD_BLOB_DIGEST,
     };
     use snix_castore::utils::gen_test_blob_engine;
-    use snix_castore::{Node, blobstore};
 
     #[tokio::test]
     async fn single_symlink() {
@@ -293,11 +292,9 @@ mod test {
             .in_sequence(&mut seq);
 
         blob_engine
-            .expect_open_write()
+            .expect_put()
             .once()
-            .return_once(|| {
-                Box::new(MockWriter::new(*HELLOWORLD_BLOB_DIGEST)) as Box<dyn blobstore::Writer>
-            })
+            .return_once(|_| Ok(*HELLOWORLD_BLOB_DIGEST))
             .in_sequence(&mut seq);
 
         let root_node = ingest_nar(
@@ -329,11 +326,9 @@ mod test {
             .return_once(|_, _| Ok(false))
             .in_sequence(&mut seq);
         blob_engine
-            .expect_open_write()
+            .expect_put()
             .once()
-            .return_once(|| {
-                Box::new(MockWriter::new(*EMPTY_BLOB_DIGEST)) as Box<dyn blobstore::Writer>
-            })
+            .return_once(|_| Ok(*EMPTY_BLOB_DIGEST))
             .in_sequence(&mut seq);
         blob_engine
             .expect_has()
