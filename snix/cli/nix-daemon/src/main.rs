@@ -4,11 +4,14 @@ use nix_compat::nix_daemon::handler::NixDaemon;
 use nix_daemon::SnixDaemon;
 use snix_build::buildservice;
 use snix_cli::make_listener;
-use snix_store::pathinfoservice::{LruPathInfoService, PathInfoService, combinators::Cache};
+use snix_store::pathinfoservice::PathInfoService;
 use snix_store::utils::{ServiceUrlsGrpc, construct_services};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::{error::Error, num::NonZeroUsize, sync::Arc};
 use tracing::{error, info};
+
+mod pathinfo_cache;
+use pathinfo_cache::FlushablePathInfoCache;
 
 /// nox: counts every pathinfo query the daemon serves and the time spent answering, so pod logs
 /// show how much of a build's wall-clock goes to store metadata queries. Logged periodically.
@@ -98,6 +101,17 @@ struct Cli {
     ///   for a GRPC remote builder.
     #[arg(long, env, default_value = "dummy:")]
     build_service_addr: String,
+
+    /// nox: entries in the local path-info cache; 0 disables it. The remote store's garbage
+    /// collector can delete what the cache remembers, so only enable it together with
+    /// `--pathinfo-cache-flush-socket` and something that flushes after every sweep.
+    #[arg(long, env = "NIX_DAEMON_PATHINFO_CACHE_ENTRIES", default_value_t = 0)]
+    pathinfo_cache_entries: usize,
+
+    /// nox: a unix socket to create; every connection to it empties the path-info cache and is
+    /// closed once that is done.
+    #[arg(long, env = "NIX_DAEMON_PATHINFO_CACHE_FLUSH_SOCKET")]
+    pathinfo_cache_flush_socket: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -141,26 +155,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )
     .await?;
 
-    // nox: front the (remote) path-info service with a local LRU read-through cache. A build's Nix
-    // eval issues tens of thousands of IsValidPath/QueryPathInfo/QueryValidPaths queries -- often for
-    // the same store paths repeatedly, and a rebuild re-queries almost the same closure. Path info is
-    // immutable, so caching it locally turns those per-query round-trips to the remote store
-    // (nox-store -> Postgres) into local hits. Capacity via NIX_DAEMON_PATHINFO_CACHE_ENTRIES
-    // (0 disables); default 100000.
-    let path_info_service: Arc<dyn PathInfoService> = {
-        let cap = std::env::var("NIX_DAEMON_PATHINFO_CACHE_ENTRIES")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(100_000);
-        match NonZeroUsize::new(cap) {
+    let path_info_service: Arc<dyn PathInfoService> =
+        match NonZeroUsize::new(cli.pathinfo_cache_entries) {
             None => path_info_service,
-            Some(cap) => Arc::new(Cache::new(
-                "nox-pathinfo-cache".to_string(),
-                LruPathInfoService::with_capacity("nox-pathinfo-lru".to_string(), cap),
-                path_info_service,
-            )),
-        }
-    };
+            Some(capacity) => {
+                let cache = FlushablePathInfoCache::new(path_info_service, capacity);
+                if let Some(socket) = &cli.pathinfo_cache_flush_socket {
+                    cache.clone().serve_flushes(socket)?;
+                }
+                cache
+            }
+        };
 
     // Count queries + daemon-side answer time; log every 5s while queries are flowing.
     let counting = Arc::new(CountingPathInfoService {
