@@ -112,6 +112,11 @@ struct Cli {
     /// closed once that is done.
     #[arg(long, env = "NIX_DAEMON_PATHINFO_CACHE_FLUSH_SOCKET")]
     pathinfo_cache_flush_socket: Option<std::path::PathBuf>,
+
+    /// nox: seconds a cached path info is served for before the store is asked again; unset =
+    /// until the next flush.
+    #[arg(long, env = "NIX_DAEMON_PATHINFO_CACHE_LIFETIME_SECS")]
+    pathinfo_cache_lifetime_secs: Option<u64>,
 }
 
 #[tokio::main]
@@ -159,7 +164,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match NonZeroUsize::new(cli.pathinfo_cache_entries) {
             None => path_info_service,
             Some(capacity) => {
-                let cache = FlushablePathInfoCache::new(path_info_service, capacity);
+                let lifetime = cli
+                    .pathinfo_cache_lifetime_secs
+                    .map(std::time::Duration::from_secs);
+                let cache = FlushablePathInfoCache::new(path_info_service, capacity, lifetime);
                 if let Some(socket) = &cli.pathinfo_cache_flush_socket {
                     cache.clone().serve_flushes(socket)?;
                 }

@@ -4,12 +4,14 @@
 //! the same store paths, and a rebuild re-queries almost the same closure; answering them
 //! locally saves a round trip to the remote store each. Path info is immutable while it exists,
 //! but the remote store's garbage collector deletes paths, so whoever runs the daemon must
-//! [flush](FlushablePathInfoCache::serve_flushes) the cache after every sweep.
+//! [flush](FlushablePathInfoCache::serve_flushes) the cache after every sweep. An answer can
+//! also be given a lifetime, for a store that protects a path for a while after vouching for it.
 
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::stream::BoxStream;
 use lru::LruCache;
@@ -20,15 +22,22 @@ use tracing::{info, warn};
 
 pub struct FlushablePathInfoCache {
     inner: Arc<dyn PathInfoService>,
-    lru: Mutex<LruCache<[u8; 20], PathInfo>>,
+    lru: Mutex<LruCache<[u8; 20], (PathInfo, Instant)>>,
+    /// How long an answer is served for; `None` = until the next flush.
+    lifetime: Option<Duration>,
     flushes: AtomicU64,
 }
 
 impl FlushablePathInfoCache {
-    pub fn new(inner: Arc<dyn PathInfoService>, capacity: NonZeroUsize) -> Arc<Self> {
+    pub fn new(
+        inner: Arc<dyn PathInfoService>,
+        capacity: NonZeroUsize,
+        lifetime: Option<Duration>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             lru: Mutex::new(LruCache::new(capacity)),
+            lifetime,
             flushes: AtomicU64::new(0),
         })
     }
@@ -44,8 +53,19 @@ impl FlushablePathInfoCache {
     fn remember(&self, path_info: &PathInfo, flushes_before: u64) {
         let mut lru = self.lru.lock().unwrap();
         if self.flushes.load(SeqCst) == flushes_before {
-            lru.put(*path_info.store_path.digest(), path_info.clone());
+            lru.put(
+                *path_info.store_path.digest(),
+                (path_info.clone(), Instant::now()),
+            );
         }
+    }
+
+    fn recall(&self, digest: &[u8; 20]) -> Option<PathInfo> {
+        let mut lru = self.lru.lock().unwrap();
+        let (path_info, since) = lru.get(digest)?;
+        self.lifetime
+            .is_none_or(|lifetime| since.elapsed() < lifetime)
+            .then(|| path_info.clone())
     }
 
     /// Flush on every connection to the unix socket at `path`, closing the connection once the
@@ -71,7 +91,7 @@ impl FlushablePathInfoCache {
 #[tonic::async_trait]
 impl PathInfoService for FlushablePathInfoCache {
     async fn get(&self, digest: [u8; 20]) -> Result<Option<PathInfo>, Error> {
-        if let Some(hit) = self.lru.lock().unwrap().get(&digest).cloned() {
+        if let Some(hit) = self.recall(&digest) {
             return Ok(Some(hit));
         }
         let flushes_before = self.flushes.load(SeqCst);
@@ -124,7 +144,25 @@ mod tests {
     }
 
     fn cache_over(store: Arc<Store>) -> Arc<FlushablePathInfoCache> {
-        FlushablePathInfoCache::new(store, NonZeroUsize::new(8).unwrap())
+        cache_with_lifetime(store, None)
+    }
+
+    fn cache_with_lifetime(
+        store: Arc<Store>,
+        lifetime: Option<Duration>,
+    ) -> Arc<FlushablePathInfoCache> {
+        FlushablePathInfoCache::new(store, NonZeroUsize::new(8).unwrap(), lifetime)
+    }
+
+    #[tokio::test]
+    async fn an_answer_past_its_lifetime_is_asked_for_again() {
+        let store = Arc::new(Store::default());
+        let cache = cache_with_lifetime(store.clone(), Some(Duration::ZERO));
+        cache.put(PATH_INFO.clone()).await.unwrap();
+
+        *store.0.lock().unwrap() = None;
+        let digest = *PATH_INFO.store_path.digest();
+        assert!(cache.get(digest).await.unwrap().is_none());
     }
 
     #[tokio::test]
